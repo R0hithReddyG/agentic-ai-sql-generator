@@ -1,66 +1,89 @@
+"""Validation: cheap deterministic checks first, then an optional LLM logic review."""
+
 from __future__ import annotations
 
-import json
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
-from llm.base import LLMProvider
-from tools.execution_tools import validate_sql_syntax
+from agents.generator_agent import clean_sql
+from agents.prompts import VALIDATOR_SYSTEM_PROMPT
+from llm.base import LLMProvider, extract_json
 from state.agent_state import ValidationCheck
+from tools.execution_tools import validate_sql_syntax
 
-VALIDATOR_SYSTEM_PROMPT = """You are a SQL validator. Check if the generated SQL is correct given the schema.
 
-Validate:
-1. All referenced tables exist in the schema
-2. All referenced columns exist in their respective tables
-3. JOIN conditions are valid
-4. Aggregations have appropriate GROUP BY clauses
-5. No ambiguous column references
+@dataclass
+class ValidationOutcome:
+    is_valid: bool
+    sql: str
+    checks: list[ValidationCheck] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    revised_by_reviewer: bool = False
 
-Return JSON: {"is_valid": bool, "issues": ["list of issues"], "corrected_sql": "optional corrected SQL or null"}
-"""
+
+def _static_check(sql: str, schema: dict[str, Any]) -> tuple[bool, ValidationCheck, list[str]]:
+    result = validate_sql_syntax(sql, schema)
+    errors = (result.data or {}).get("errors", []) if result.data else [result.error or "invalid"]
+    check = ValidationCheck(
+        check_name="static_validation",
+        passed=result.success,
+        details=None if result.success else "; ".join(errors),
+    )
+    return result.success, check, list(errors)
 
 
 def validate_sql(
     sql: str,
-    schema_context: dict[str, Any],
+    question: str,
+    schema: dict[str, Any],
+    schema_text: str,
     llm: LLMProvider,
-) -> tuple[bool, list[ValidationCheck], str | None]:
-    checks: list[ValidationCheck] = []
+    use_llm_review: bool = True,
+) -> ValidationOutcome:
+    """Validate SQL. Deterministic checks (parse, safety, identifiers) gate the LLM review.
 
-    syntax_result = validate_sql_syntax(sql)
-    checks.append(ValidationCheck(
-        check_name="syntax_validation",
-        passed=syntax_result.success,
-        details=syntax_result.error,
-    ))
+    If the reviewer proposes a correction, the correction must itself pass the static
+    checks before it replaces the original - the LLM is never trusted blindly.
+    """
+    ok, check, errors = _static_check(sql, schema)
+    outcome = ValidationOutcome(is_valid=ok, sql=sql, checks=[check], issues=errors)
+    if not ok or not use_llm_review:
+        return outcome
 
-    if not syntax_result.success:
-        return False, checks, None
+    prompt = f"Question: {question}\n\nSQL:\n{sql}\n\nSchema:\n{schema_text}"
+    response = llm.generate(prompt=prompt, system_prompt=VALIDATOR_SYSTEM_PROMPT,
+                            purpose="validate")
+    data = extract_json(response.content)
+    if data is None:  # reviewer unavailable/garbled: static checks already passed
+        outcome.checks.append(ValidationCheck(check_name="llm_review", passed=True,
+                                              details="Reviewer output unparseable; skipped"))
+        return outcome
 
-    prompt = f"""Validate this SQL against the schema:
+    if data.get("is_valid", True):
+        outcome.checks.append(ValidationCheck(check_name="llm_review", passed=True))
+        return outcome
 
-SQL: {sql}
+    issues = [str(i) for i in data.get("issues", [])] or ["Reviewer flagged the query"]
+    corrected: Optional[str] = None
+    if isinstance(data.get("corrected_sql"), str) and data["corrected_sql"].strip():
+        corrected = clean_sql(data["corrected_sql"])
 
-Schema:
-{json.dumps(schema_context, indent=2, default=str)}
+    if corrected and corrected != sql:
+        c_ok, c_check, c_errors = _static_check(corrected, schema)
+        c_check.check_name = "llm_review_correction"
+        outcome.checks.append(ValidationCheck(check_name="llm_review", passed=False,
+                                              details="; ".join(issues)))
+        outcome.checks.append(c_check)
+        if c_ok:
+            outcome.sql = corrected
+            outcome.revised_by_reviewer = True
+            return outcome
+        outcome.is_valid = False
+        outcome.issues = issues + c_errors
+        return outcome
 
-Return only valid JSON."""
-
-    response = llm.generate(prompt=prompt, system_prompt=VALIDATOR_SYSTEM_PROMPT)
-
-    try:
-        data = json.loads(response.content)
-    except json.JSONDecodeError:
-        data = {"is_valid": True, "issues": [], "corrected_sql": None}
-
-    is_valid = data.get("is_valid", True)
-    issues = data.get("issues", [])
-    corrected_sql = data.get("corrected_sql")
-
-    checks.append(ValidationCheck(
-        check_name="semantic_validation",
-        passed=is_valid,
-        details="; ".join(issues) if issues else None,
-    ))
-
-    return is_valid, checks, corrected_sql
+    outcome.is_valid = False
+    outcome.issues = issues
+    outcome.checks.append(ValidationCheck(check_name="llm_review", passed=False,
+                                          details="; ".join(issues)))
+    return outcome

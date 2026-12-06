@@ -1,61 +1,66 @@
+"""Result verification: does the result plausibly answer the question?"""
+
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import Any
 
-from llm.base import LLMProvider
-from tools.result_tools import verify_result_shape, check_aggregation_consistency
+from agents.prompts import VERIFIER_SYSTEM_PROMPT
+from llm.base import LLMProvider, extract_json
 from state.agent_state import ValidationCheck
+from tools.result_tools import check_results
 
-VERIFIER_SYSTEM_PROMPT = """You are a result verification engine. Determine if the query results correctly answer the original question.
 
-Check:
-1. Does the result shape match expectations?
-2. Are there semantic inconsistencies?
-3. Does the data actually answer the question asked?
-
-Return JSON: {"is_verified": bool, "issues": ["list of issues"], "confidence": 0.0-1.0}
-"""
+@dataclass
+class VerificationOutcome:
+    is_verified: bool
+    confidence: float
+    checks: list[ValidationCheck] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def verify_results(
     question: str,
     sql: str,
     rows: list[dict[str, Any]],
+    columns: list[str],
     llm: LLMProvider,
-) -> tuple[bool, list[ValidationCheck], float]:
-    checks: list[ValidationCheck] = []
+) -> VerificationOutcome:
+    heuristic = check_results(question, rows, columns)
+    h_data = heuristic.data or {}
+    h_issues = list(h_data.get("issues", []))
+    warnings = list(h_data.get("warnings", []))
+    checks = [ValidationCheck(check_name="result_heuristics", passed=heuristic.success,
+                              details="; ".join(h_issues) or None)]
 
-    shape_result = verify_result_shape(rows)
-    checks.append(ValidationCheck(
-        check_name="result_shape",
-        passed=shape_result.success,
-        details=shape_result.error,
-    ))
+    sample = json.dumps(rows[:10], default=str)
+    prompt = (
+        f"Question: {question}\n\nSQL:\n{sql}\n\n"
+        f"Result: {len(rows)} rows, columns {columns}\nFirst rows: {sample}"
+    )
+    response = llm.generate(prompt=prompt, system_prompt=VERIFIER_SYSTEM_PROMPT, purpose="verify")
+    data = extract_json(response.content)
+    if data is None:
+        llm_ok, confidence, llm_issues = True, 0.6, []
+        warnings.append("Verifier output unparseable; relying on heuristic checks")
+    else:
+        llm_ok = bool(data.get("is_verified", True))
+        try:
+            confidence = max(0.0, min(1.0, float(data.get("confidence", 0.6))))
+        except (TypeError, ValueError):
+            confidence = 0.6
+        llm_issues = [str(i) for i in data.get("issues", [])]
+    checks.append(ValidationCheck(check_name="llm_verification", passed=llm_ok,
+                                  details="; ".join(llm_issues) or None))
 
-    prompt = f"""Verify these results answer the question:
-
-Question: {question}
-SQL: {sql}
-Results ({len(rows)} rows): {json.dumps(rows[:10], default=str)}
-
-Return only valid JSON."""
-
-    response = llm.generate(prompt=prompt, system_prompt=VERIFIER_SYSTEM_PROMPT)
-
-    try:
-        data = json.loads(response.content)
-    except json.JSONDecodeError:
-        data = {"is_verified": True, "issues": [], "confidence": 0.5}
-
-    is_verified = data.get("is_verified", True)
-    issues = data.get("issues", [])
-    confidence = data.get("confidence", 0.5)
-
-    checks.append(ValidationCheck(
-        check_name="semantic_verification",
-        passed=is_verified,
-        details="; ".join(issues) if issues else None,
-    ))
-
-    return is_verified, checks, confidence
+    if h_issues:  # hard heuristic failures cap confidence regardless of the LLM's opinion
+        confidence = min(confidence, 0.4)
+    return VerificationOutcome(
+        is_verified=llm_ok and heuristic.success,
+        confidence=confidence,
+        checks=checks,
+        issues=h_issues + llm_issues,
+        warnings=warnings,
+    )

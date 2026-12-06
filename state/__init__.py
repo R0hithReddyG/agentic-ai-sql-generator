@@ -1,31 +1,30 @@
-"""State package for agent state machine.
-
-Contains the typed AgentState model, status enum, and supporting types
-used throughout the orchestrator loop.
-"""
+"""Agent state machine types and in-process memory."""
 
 from state.agent_state import (
     AgentState,
     AgentStatus,
-    IntentAnalysis,
+    CorrectionAttempt,
+    ErrorRecord,
     ExecutionPlan,
+    IntentAnalysis,
     SubPlan,
     ToolCallRecord,
-    ErrorRecord,
-    CorrectionAttempt,
     ValidationCheck,
 )
-from state.memory import PersistentMemory
+from state.memory import SchemaCache, SessionMemory, schema_cache, session_memory
 
 __all__ = [
     "AgentState",
     "AgentStatus",
-    "IntentAnalysis",
+    "CorrectionAttempt",
+    "ErrorRecord",
     "ExecutionPlan",
+    "IntentAnalysis",
+    "SchemaCache",
+    "SessionMemory",
     "SubPlan",
     "ToolCallRecord",
-    "ErrorRecord",
-    "CorrectionAttempt",
     "ValidationCheck",
-    "PersistentMemory",
+    "schema_cache",
+    "session_memory",
 ]

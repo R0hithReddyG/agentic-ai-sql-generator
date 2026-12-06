@@ -1,46 +1,58 @@
+"""Error recovery: turn a concrete failure (DB error, unknown column...) into a fix."""
+
 from __future__ import annotations
 
-import json
-from typing import Any
+from dataclasses import dataclass
+from typing import Optional
 
-from llm.base import LLMProvider
+from agents.generator_agent import extract_sql
+from agents.prompts import ERROR_RECOVERY_SYSTEM_PROMPT
+from llm.base import LLMProvider, extract_json
 
-ERROR_RECOVERY_SYSTEM_PROMPT = """You are a SQL error recovery agent. Analyze the error and produce a corrected SQL query.
 
-Given:
-- The original question
-- The failed SQL
-- The error message
-- The database schema
+@dataclass
+class RecoveryResult:
+    corrected_sql: Optional[str]
+    root_cause: str
 
-Diagnose the root cause and return a corrected SQL query.
 
-Return JSON: {"root_cause": "explanation", "corrected_sql": "fixed SQL", "explanation": "what was wrong"}
-"""
+def classify_error(message: str) -> str:
+    """Coarse error taxonomy, recorded in the trace and useful for analytics on failures."""
+    m = message.lower()
+    if "safety" in m or "forbidden" in m or "not allowed" in m:
+        return "safety_violation"
+    if "unknown table" in m or "no such table" in m:
+        return "unknown_table"
+    if "column" in m and ("unknown" in m or "could not be resolved" in m or "no such" in m):
+        return "unknown_column"
+    if "ambiguous" in m:
+        return "ambiguous_column"
+    if "syntax" in m or "parse" in m:
+        return "syntax_error"
+    if "timeout" in m or "interrupted" in m:
+        return "timeout"
+    return "other"
 
 
 def recover_from_error(
     question: str,
     failed_sql: str,
     error_message: str,
-    schema_context: dict[str, Any],
+    schema_text: str,
     llm: LLMProvider,
-) -> tuple[str, str]:
-    prompt = f"""Fix this SQL error:
-
-Question: {question}
-Failed SQL: {failed_sql}
-Error: {error_message}
-
-Schema:
-{json.dumps(schema_context, indent=2, default=str)}
-
-Return only valid JSON with root_cause, corrected_sql, and explanation keys."""
-
-    response = llm.generate(prompt=prompt, system_prompt=ERROR_RECOVERY_SYSTEM_PROMPT)
-
-    try:
-        data = json.loads(response.content)
-        return data.get("corrected_sql", failed_sql), data.get("root_cause", "Unknown error")
-    except json.JSONDecodeError:
-        return failed_sql, "Failed to parse error recovery response"
+) -> RecoveryResult:
+    prompt = (
+        f"Question: {question}\n\nFailed SQL:\n{failed_sql}\n\n"
+        f"Error ({classify_error(error_message)}): {error_message}\n\nSchema:\n{schema_text}"
+    )
+    response = llm.generate(
+        prompt=prompt, system_prompt=ERROR_RECOVERY_SYSTEM_PROMPT, purpose="recover"
+    )
+    data = extract_json(response.content) or {}
+    corrected = extract_sql(response.content, key="corrected_sql")
+    if corrected and corrected.strip() == failed_sql.strip():
+        corrected = None  # a "fix" identical to the failure is no fix
+    return RecoveryResult(
+        corrected_sql=corrected,
+        root_cause=str(data.get("root_cause") or data.get("explanation") or "Unknown"),
+    )

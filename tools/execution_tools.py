@@ -1,116 +1,111 @@
+"""SQL validation and execution tools."""
+
 from __future__ import annotations
 
-import time
 from typing import Any, Optional
 
-from database.engine import execute_read_only
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import OptimizeError, ParseError
+from sqlglot.optimizer.qualify import qualify
+
+from config.settings import get_settings
+from database.engine import execute_read_only, get_engine
 from database.safety import validate_sql_safety
-from tools.base_tool import ToolOutput
+from tools.base_tool import ToolOutput, timed_tool
 from tools.registry import ToolRegistry
 
 
+@timed_tool("execute_query")
+def _execute(sql: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    is_safe, reason = validate_sql_safety(sql)
+    if not is_safe:
+        raise PermissionError(f"Safety violation: {reason}")
+    result = execute_read_only(sql, params)
+    return {
+        "rows": result.rows,
+        "columns": result.columns,
+        "row_count": len(result.rows),
+        "truncated": result.truncated,
+    }
+
+
 def execute_query(sql: str, params: Optional[dict[str, Any]] = None) -> ToolOutput:
-    start = time.time()
+    """Run a read-only query (safety-checked, row-capped, time-limited)."""
+    return _execute(sql, params)
+
+
+def _schema_mapping(schema_context: dict[str, Any]) -> dict[str, dict[str, str]]:
+    return {
+        table: {c["name"]: c.get("type", "TEXT") for c in info.get("columns", [])}
+        for table, info in schema_context.items()
+    }
+
+
+def check_schema_references(sql: str, schema_context: dict[str, Any]) -> list[str]:
+    """Deterministically check that every table and column referenced exists.
+
+    Catches the most common text-to-SQL failure (hallucinated identifiers) without spending
+    an LLM call or a database round-trip.
+    """
+    if not schema_context:
+        return []
+    dialect = get_settings().dialect
     try:
-        is_safe, reason = validate_sql_safety(sql)
-        if not is_safe:
-            return ToolOutput(
-                tool_name="execute_query",
-                success=False,
-                error=f"Safety violation: {reason}",
-                duration_ms=(time.time() - start) * 1000,
-            )
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except ParseError as exc:
+        return [f"Parse error: {str(exc).splitlines()[0]}"]
 
-        rows = execute_read_only(sql, params)
-        columns = list(rows[0].keys()) if rows else []
-        return ToolOutput(
-            tool_name="execute_query",
-            success=True,
-            data={
-                "rows": rows,
-                "columns": columns,
-                "row_count": len(rows),
-            },
-            duration_ms=(time.time() - start) * 1000,
-        )
-    except Exception as e:
-        return ToolOutput(
-            tool_name="execute_query",
-            success=False,
-            error=str(e),
-            duration_ms=(time.time() - start) * 1000,
-        )
+    known_tables = {t.lower() for t in schema_context}
+    cte_names = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    issues = []
+    for table in tree.find_all(exp.Table):
+        name = table.name.lower()
+        if name and name not in known_tables and name not in cte_names:
+            issues.append(f"Unknown table: {table.name}")
+    if issues:
+        return sorted(set(issues))
 
-
-def validate_sql_syntax(sql: str) -> ToolOutput:
-    start = time.time()
     try:
-        import sqlglot
-        from config.settings import get_settings
-
-        dialect = get_settings().dialect
-        parsed = sqlglot.parse(sql, read=dialect)
-        errors = []
-        for expr in parsed:
-            if expr is None:
-                errors.append("Empty expression found")
-
-        is_safe, safety_reason = validate_sql_safety(sql)
-        if not is_safe:
-            errors.append(f"Safety: {safety_reason}")
-
-        return ToolOutput(
-            tool_name="validate_sql_syntax",
-            success=len(errors) == 0,
-            data={"parsed": True, "errors": errors},
-            error="; ".join(errors) if errors else None,
-            duration_ms=(time.time() - start) * 1000,
-        )
-    except Exception as e:
-        return ToolOutput(
-            tool_name="validate_sql_syntax",
-            success=False,
-            error=str(e),
-            duration_ms=(time.time() - start) * 1000,
-        )
+        qualify(tree, schema=_schema_mapping(schema_context), dialect=dialect,
+                validate_qualify_columns=True)
+    except OptimizeError as exc:
+        issues.append(str(exc).split(". Line:")[0])
+    except Exception:  # noqa: BLE001 - optimizer edge cases must not block a valid query
+        pass
+    return issues
 
 
-def explain_query(sql: str) -> ToolOutput:
-    start = time.time()
-    try:
-        is_safe, reason = validate_sql_safety(sql)
-        if not is_safe:
-            return ToolOutput(
-                tool_name="explain_query",
-                success=False,
-                error=f"Safety violation: {reason}",
-                duration_ms=(time.time() - start) * 1000,
-            )
+@timed_tool("validate_sql")
+def _validate(sql: str, schema_context: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    is_safe, reason = validate_sql_safety(sql)
+    if not is_safe:
+        return {"syntax_ok": False, "safe": False, "errors": [f"Safety: {reason}"]}
+    schema_errors = check_schema_references(sql, schema_context or {})
+    return {"syntax_ok": True, "safe": True, "errors": schema_errors}
 
-        from database.engine import get_engine
-        from sqlalchemy import text
 
-        engine = get_engine()
-        with engine.connect() as conn:
-            result = conn.execute(text(f"EXPLAIN QUERY PLAN {sql}"))
-            columns = list(result.keys())
-            rows = [dict(zip(columns, row)) for row in result]
-        return ToolOutput(
-            tool_name="explain_query",
-            success=True,
-            data={"plan": rows},
-            duration_ms=(time.time() - start) * 1000,
-        )
-    except Exception as e:
-        return ToolOutput(
-            tool_name="explain_query",
-            success=False,
-            error=str(e),
-            duration_ms=(time.time() - start) * 1000,
-        )
+def validate_sql_syntax(sql: str, schema_context: Optional[dict[str, Any]] = None) -> ToolOutput:
+    """Parse + safety + schema-reference check. ``success`` is False if any check fails."""
+    out = _validate(sql, schema_context)
+    if out.success and out.data and out.data["errors"]:
+        out.success = False
+        out.error = "; ".join(out.data["errors"])
+    return out
+
+
+@timed_tool("explain_query")
+def explain_query(sql: str) -> dict[str, Any]:
+    """Return the database's query plan without executing the query."""
+    is_safe, reason = validate_sql_safety(sql)
+    if not is_safe:
+        raise PermissionError(f"Safety violation: {reason}")
+    prefix = "EXPLAIN QUERY PLAN" if get_engine().dialect.name == "sqlite" else "EXPLAIN"
+    result = execute_read_only(f"{prefix} {sql.rstrip().rstrip(';')}")
+    return {"plan": result.rows}
 
 
 registry = ToolRegistry()
-registry.register("execute_query", execute_query)
-registry.register("validate_sql_syntax", validate_sql_syntax)
-registry.register("explain_query", explain_query)
+registry.register("execute_query", execute_query, "Execute a read-only SQL query.")
+registry.register("validate_sql", validate_sql_syntax, "Check syntax, safety and identifiers.")
+registry.register("explain_query", explain_query, "Show the query plan without running it.")

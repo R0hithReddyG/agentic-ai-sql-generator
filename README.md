@@ -1,185 +1,182 @@
 # Agentic SQL Query Generator
 
-Production-oriented agentic AI system that converts natural language questions into SQL queries through autonomous planning, tool use, iterative error recovery, and result verification.
+Ask a database a question in plain English; get back **validated, read-only SQL**, the
+result rows, a natural-language answer and a full trace of how the agent got there.
+
+The agent grounds itself in the live schema, checks every query **deterministically before
+it runs** (parse, safety, every table/column exists), executes on a **read-only, time-limited
+connection**, verifies the result, and **repairs its own mistakes** within a bounded retry
+budget.
+
+```text
+$ python main.py -q "Total revenue by product category" --show-trace
+
+Status:   completed
+SQL:      SELECT p.category, ROUND(SUM(oi.quantity * oi.unit_price * (1 - oi.discount)), 2) AS revenue
+          FROM order_items oi JOIN products p ON ... JOIN orders o ON ... WHERE o.status <> 'cancelled' ...
+Trace:
+  [ok ] attempt 0  generate_sql
+  [ERR] attempt 0  validate_sql        -> Unknown column: category_name
+  [ok ] attempt 0  recover_from_error
+  [ok ] attempt 1  validate_sql
+  [ok ] attempt 1  execute_sql
+  [ok ] attempt 1  verify_results
+  correction: Column 'category_name' does not exist; closest is 'category'
+```
+
+## Highlights
+
+| | |
+|---|---|
+| **Explicit state machine** | `intent → schema → plan → [generate → validate → execute → verify]×N → synthesize`. Deterministic control flow, LLM inside each step; every transition is recorded. |
+| **Self-correction** | Hard failures (bad identifier, DB error) go to an error-recovery agent that patches the SQL; soft failures (result looks wrong) trigger regeneration with the verifier's feedback. All failed attempts are fed back into the next prompt. |
+| **Static validation first** | sqlglot parses the SQL and checks that every table and column exists *before* any LLM review or DB round-trip. Catches hallucinated identifiers for free. |
+| **Defence in depth** | (1) AST-based safety check (no regex keyword lists); (2) database-level read-only connection (`PRAGMA query_only` / read-only transactions); (3) query timeout; (4) row cap. |
+| **Schema grounding** | Live introspection (TTL-cached), low-cardinality column values (`status ∈ {'cancelled', 'delivered', …}`), a business glossary ("revenue excludes cancelled orders"), and lexical schema linking + FK expansion for large schemas. |
+| **Measured** | `eval/` scores **execution accuracy** against gold SQL (the Spider/BIRD metric), plus first-attempt accuracy, rescues by self-correction, p50/p95 latency and tokens. Ablation: with vs. without self-correction. |
+| **Observable** | Per-step trace with timings and attempt numbers; LLM calls, tokens and latency per agent role. |
+| **Provider-agnostic** | `mock` (offline, deterministic, used in tests/CI) or any OpenAI-compatible endpoint (OpenAI, Ollama, vLLM, Azure…). |
+| **Interfaces** | CLI (+ interactive REPL with conversation memory), FastAPI REST API, Streamlit UI. |
 
 ## Architecture
 
-```
-User Question
-     │
-     ▼
-┌─────────────────┐
-│  Orchestrator    │ ◄── Main ReAct Loop
-│  Agent           │
-└────┬────────────┘
-     │
-     ├──► Intent Analysis (LLM)
-     ├──► Schema Discovery (DB Tools)
-     ├──► Query Planning (LLM + Decomposer)
-     ├──► SQL Generation (LLM, schema-grounded)
-     ├──► SQL Validation (sqlglot + LLM + Safety)
-     ├──► Query Execution (Read-only DB)
-     │       │
-     │       ├── SUCCESS ──► Result Verification ──► Answer Synthesis
-     │       │
-     │       └── ERROR ──► Error Recovery (LLM) ──► Retry (bounded)
-     │
-     └──► Final Answer + Full Execution Trace
+```mermaid
+flowchart TD
+    Q[Question] --> I[Intent analysis]
+    I -->|ambiguous| C[Ask for clarification]
+    I --> S[Schema discovery<br/>cache + linking + glossary]
+    S --> P[Planning]
+    P --> G[SQL generation]
+    G --> V{Validation<br/>parse · safety · identifiers · LLM review}
+    V -->|invalid| R[Error recovery]
+    V -->|valid| E{Execute<br/>read-only · timeout · row cap}
+    E -->|DB error| R
+    R -->|patched SQL| V
+    E -->|rows| VR{Verify result<br/>heuristics + LLM judge}
+    VR -->|low confidence| G
+    VR -->|verified| A[Answer synthesis]
+    A --> OUT[Answer + SQL + rows + trace]
+    R -.->|retry budget exhausted| F[Fail with diagnostics<br/>or best result + caveat]
 ```
 
-### Agent State Machine
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design rationale and trade-offs.
 
-The agent progresses through explicit states: `IDLE → INTENT_ANALYSIS → SCHEMA_DISCOVERY → PLANNING → SQL_GENERATION → VALIDATION → EXECUTION → RESULT_VERIFICATION → ANSWER_SYNTHESIS → COMPLETED`. On failure, it transitions to `ERROR_RECOVERY` and loops back with bounded retries.
-
-### Why This Design vs Alternatives
-
-| Approach | Pros | Cons |
-|----------|------|------|
-| **Single LLM call** | Fast, simple | Hallucinates schemas, no error recovery, no verification |
-| **LangChain chain** | Modular | Hidden state, hard to debug, vendor lock-in |
-| **This ReAct agent** | Observable, safe, self-correcting | More latency, requires LLM |
-
-## Project Structure
-
-```
-agentic-sql/
-├── agents/              # Agent modules (orchestrator, planner, generator, etc.)
-│   ├── orchestrator.py  # Core ReAct loop
-│   ├── schema_agent.py  # Intent analysis
-│   ├── planner_agent.py # Schema discovery
-│   ├── generator_agent.py # SQL generation
-│   ├── validator_agent.py # SQL validation
-│   ├── executor_agent.py  # Query execution wrapper
-│   ├── verifier_agent.py  # Result verification
-│   ├── error_recovery.py  # Autonomous error fixing
-│   └── synthesizer.py     # Answer synthesis
-├── config/              # Configuration
-│   ├── settings.py      # Pydantic settings
-│   └── default_schema.sql
-├── database/            # Database layer
-│   ├── engine.py        # SQLAlchemy engine
-│   ├── models.py        # ORM models (6 tables)
-│   ├── safety.py        # SQL safety validation
-│   └── seed.py          # Sample data seeder
-├── eval/                # Evaluation & benchmarks
-│   └── benchmark.py
-├── examples/            # Example traces
-│   └── traces.json
-├── llm/                 # LLM abstraction
-│   ├── base.py          # Abstract provider
-│   ├── factory.py       # Provider factory
-│   ├── mock_provider.py # Deterministic mock
-│   └── openai_provider.py # OpenAI integration
-├── plan/                # Query planning
-│   └── decomposer.py
-├── services/            # API layer
-│   ├── api.py           # FastAPI app
-│   └── query_service.py # Business logic
-├── state/               # Agent state
-│   ├── agent_state.py   # Typed state models
-│   └── memory.py        # Persistent memory
-├── tests/               # Test suite
-├── tools/               # Tool definitions
-│   ├── base_tool.py     # Base classes
-│   ├── registry.py      # Tool registry
-│   ├── schema_tools.py  # Schema inspection
-│   ├── execution_tools.py # SQL execution/validation
-│   ├── result_tools.py  # Result verification
-│   └── trace_tool.py    # Tracing
-├── ui/                  # Frontend
-│   └── streamlit_app.py
-├── main.py              # CLI entry points
-└── pyproject.toml
-```
-
-## Setup
+## Quick start
 
 ```bash
-pip install -e ".[dev,openai]"
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -e ".[dev,ui,openai]"
+
+python main.py --demo                                   # 5 scenarios incl. self-correction & clarification
+python main.py -q "Which products have never been ordered?" --show-trace
+python main.py --interactive                            # REPL with session memory
+python main.py --serve                                  # REST API -> http://127.0.0.1:8000/docs
+streamlit run ui/streamlit_app.py                       # UI
+python -m eval.benchmark                                # evaluation
+pytest                                                  # 84 tests
 ```
 
-## Usage
-
-### CLI
+The default `LLM_PROVIDER=mock` needs no API key. To use a real model:
 
 ```bash
-python main.py -q "How many employees are in each department?"
+export LLM_PROVIDER=openai OPENAI_API_KEY=sk-...        # PowerShell: $env:LLM_PROVIDER="openai"
+python main.py -q "What is the average order value per customer country?"
 ```
 
-### Demo
+Docker: `cp .env.example .env && docker compose up` (API on :8000, UI on :8501).
 
-```bash
-python main.py --demo
-# or: run-demo
-```
+## REST API
 
-### API Server
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/query` | `{"question": "...", "session_id": "optional", "include_trace": true}` |
+| `GET` | `/health` | DB connectivity, provider, schema-cache stats |
+| `GET` | `/schema?format=json\|text` | Introspected schema (what the model sees with `text`) |
+| `POST` | `/schema/refresh` | Invalidate the schema cache after a migration |
+| `GET` | `/tools` | Registered tools |
+| `DELETE` | `/sessions/{id}` | Forget a conversation |
 
-```bash
-python -c "from main import run_server; run_server()"
-# or: run-server
-```
+Response (abridged):
 
-Then POST to `http://localhost:8000/query`:
 ```json
-{"question": "Top 5 customers by revenue"}
+{
+  "status": "completed",
+  "answer": "Country India, customer count 23.",
+  "sql": "SELECT country, COUNT(*) AS customer_count FROM customers GROUP BY country ORDER BY customer_count DESC, country LIMIT 1",
+  "columns": ["country", "customer_count"],
+  "results": [{"country": "India", "customer_count": 23}],
+  "confidence": 0.85, "caveats": [], "attempts": 1, "corrections": [],
+  "trace": [{"step": "analyze_intent", "attempt": 0, "success": true, "duration_ms": 0.2}, "..."],
+  "llm_usage": {"llm_calls": 6, "total_tokens": 2980, "calls_by_purpose": {"intent": 1, "generate": 1, "...": 1}}
+}
 ```
 
-### Streamlit UI
+Full example traces: [examples/traces.json](examples/traces.json) (regenerate with `python scripts/generate_traces.py`).
+
+## Evaluation
+
+`eval/dataset.json` holds 18 questions (easy → hard) with hand-written gold SQL. A
+prediction counts as correct when its **result set** equals the gold result set
+(order-, alias- and column-order-insensitive; numbers rounded to 2 dp), so differently
+written but equivalent SQL is not penalised.
 
 ```bash
-streamlit run ui/streamlit_app.py
+python -m eval.benchmark                         # report
+python -m eval.benchmark --ablation              # max_retries=0 vs 3
+python -m eval.benchmark --provider openai --output results.json
 ```
 
-### Benchmark
+> **Important:** with the default `mock` provider the numbers (100% EX; 94.4% first-attempt,
+> one question rescued by self-correction) only show that the harness and the correction
+> loop work - the mock's rules were written for these questions. Run with a real model
+> to measure model quality.
 
-```bash
-python -c "from main import run_benchmark; run_benchmark()"
-# or: run-benchmark
+## Configuration
+
+All settings are environment variables - see [.env.example](.env.example). The important ones:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLM_PROVIDER` | `mock` | `mock` or `openai` (any OpenAI-compatible server via `OPENAI_BASE_URL`) |
+| `DATABASE_URL` | `sqlite:///agentic_sql_demo.db` | SQLAlchemy URL (PostgreSQL supported by the engine layer) |
+| `MAX_AGENT_RETRIES` | `3` | Extra attempts after the first (so 4 attempts max) |
+| `ENABLE_LLM_VALIDATION` | `true` | LLM logic review after static checks (turn off to save one call/attempt) |
+| `VERIFICATION_THRESHOLD` | `0.6` | Min verifier confidence to accept a result without a caveat |
+| `QUERY_TIMEOUT_SECONDS` | `10` | Per-query wall-clock limit |
+| `MAX_ROWS_RETURNED` | `1000` | Row cap; truncation is reported as a caveat |
+| `MAX_TABLES_IN_PROMPT` | `8` | Above this, schema linking selects the relevant tables |
+
+## Project layout
+
+```
+agents/          orchestrator (state machine) + one module per step, prompts.py
+database/        engines (read-only + admin), AST safety check, models, seed, semantic layer
+tools/           tool functions (schema, validation, execution, result checks) + registry
+llm/             provider interface, OpenAI-compatible provider, deterministic mock, usage tracking
+state/           typed AgentState, schema cache, session memory
+services/        FastAPI app + shared request/response models
+ui/              Streamlit app
+eval/            gold dataset + execution-accuracy benchmark
+tests/           84 tests (safety, engine, tools, orchestrator paths, API, eval)
+docs/            ARCHITECTURE.md, INTERVIEW_GUIDE.md
 ```
 
-## Environment Variables
+## Demo database
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DATABASE_URL` | `sqlite:///agentic_sql_demo.db` | Database connection string |
-| `LLM_PROVIDER` | `mock` | `mock` or `openai` |
-| `OPENAI_API_KEY` | - | Required for OpenAI provider |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Model name |
-| `OPENAI_BASE_URL` | - | Custom API base URL |
-| `MAX_AGENT_RETRIES` | `3` | Max error recovery attempts |
-| `SQL_DIALECT` | `sqlite` | Target SQL dialect |
-| `API_HOST` | `0.0.0.0` | Server host |
-| `API_PORT` | `8000` | Server port |
+Six tables seeded deterministically (`random.Random(42)`): `departments` (5), `employees` (50),
+`customers` (100), `products` (29), `orders` (200), `order_items` (~600). Three products are
+never ordered and orders span 2023-2024, so every benchmark question has a real answer.
 
-## Database Schema
+## Limitations
 
-6 interconnected tables seeded with realistic data:
-- **departments** (5 rows) - Company departments
-- **employees** (50 rows) - Staff with salaries, titles, hire dates
-- **customers** (100 rows) - Global customer base
-- **products** (30 rows) - Multi-category product catalog
-- **orders** (200 rows) - Transactional orders
-- **order_items** (~600 rows) - Line items with quantities, prices, discounts
+- The mock provider is rule-based; real accuracy depends on the configured model.
+- Schema linking is lexical (no embeddings); fine for tens of tables, not thousands.
+- Session memory and the schema cache are in-process (move to Redis for multiple workers).
+- No authentication or row-level security on the API - put it behind a gateway and use a
+  database role that only sees permitted tables.
+- Tested on SQLite; the engine has PostgreSQL read-only/timeout support but the gold SQL and
+  mock rules are SQLite-flavoured.
 
-## Security
+## License
 
-- Read-only query execution enforced at the database layer
-- SQL safety validation blocks DDL, DML, dangerous patterns (DROP, TRUNCATE, EXEC, etc.)
-- Multiple statement injection prevention
-- Bounded retry limits prevent runaway execution
-- No secrets logged or exposed in traces
-
-## Tests
-
-```bash
-pytest tests/ -v
-```
-
-## Limitations & Future Work
-
-- Currently supports SQLite primarily; PostgreSQL adapter exists but needs testing
-- Mock LLM returns deterministic responses; real evaluation requires OpenAI/local models
-- No multi-turn conversation memory across sessions
-- No streaming responses
-- Future: Add LangGraph/LangSmith observability, support more dialects, add caching layer
+MIT
