@@ -70,12 +70,36 @@ pip install -e ".[dev,ui,openai]"
 
 python main.py --demo                                   # 5 scenarios incl. self-correction & clarification
 python main.py -q "Which products have never been ordered?" --show-trace
-python main.py --interactive                            # REPL with session memory
+python main.py                                          # interactive mode with session memory
 python main.py --serve                                  # REST API -> http://127.0.0.1:8000/docs
 streamlit run ui/streamlit_app.py                       # UI
 python -m eval.benchmark                                # evaluation
 pytest                                                  # 84 tests
 ```
+
+On Windows PowerShell, set up with these commands instead; the rest are the same:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev,ui,openai]"
+```
+
+### Command-line options
+
+| Option | What it does |
+|---|---|
+| `-q`, `--question "..."` | Answer one question and exit |
+| `-i`, `--interactive` | Ask questions in a loop (the default when no question is given) |
+| `--demo` | Run the demo questions |
+| `--serve` | Start the REST API |
+| `--show-trace` | Show each step, its timing and any corrections |
+| `--json` | Print the full agent state as JSON (with `-q`) |
+| `--provider mock\|openai` | Override `LLM_PROVIDER` for this run |
+| `--reset-db` | Recreate the demo database before running |
+| `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING` (default) or `ERROR` |
+
+### Using a real model
 
 The default `LLM_PROVIDER=mock` needs no API key. To use a real model:
 
