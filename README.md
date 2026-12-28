@@ -60,6 +60,7 @@ flowchart TD
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design rationale and trade-offs.
+For a worked example and what changes at scale, see [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 
 ## Quick start
 
@@ -158,7 +159,7 @@ services/        FastAPI app + shared request/response models
 ui/              Streamlit app
 eval/            gold dataset + execution-accuracy benchmark
 tests/           84 tests (safety, engine, tools, orchestrator paths, API, eval)
-docs/            ARCHITECTURE.md, INTERVIEW_GUIDE.md
+docs/            ARCHITECTURE.md, HOW_IT_WORKS.md, INTERVIEW_GUIDE.md
 ```
 
 ## Demo database
